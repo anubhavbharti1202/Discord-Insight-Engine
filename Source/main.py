@@ -1,542 +1,302 @@
-import os
+"""DIE member sync. Python 3.12, discord.py 2.x, psycopg2-binary, functions-framework.
+
+HTTP entry point: run_discord_pull. Existing tables and triggers in public.
+Set DISCORD_GUILD_ID (numeric server ID), DB_HOST (Supabase transaction pooler),
+DB_USER and optionally DB_NAME (postgres). Use the same injected DISCORD_BOT_TOKEN
+and DB_PASSWORD or GOOGLE_CLOUD_PROJECT with google-cloud-secret-manager.
+Keep Server Members and Presence intents enabled. No new tables or scheduled jobs.
+
+MAX_DEPARTURES optionally sets a per-run safety cap. Default: 5% rounded up,
+at least five. A blocked run changes nothing. Verify genuine mass departures
+before temporarily increasing the cap. Never point this at a different guild
+using the same single-server database. Keep the scheduler authenticated.
+"""
 import asyncio
 import logging
+import os
 import time
+from contextlib import closing
+from datetime import timezone
+from itertools import islice
 
 import discord
-from discord.ext import commands
+import functions_framework
 import psycopg2
 from psycopg2.extras import execute_values
-import functions_framework
 
-# Local testing only: load a .env file if python-dotenv is installed.
 try:
     from dotenv import load_dotenv
-    load_dotenv()
 except ImportError:
     pass
+else:
+    load_dotenv(override=False)
 
-
-# ---------------------------------------------------------------------------
-# Logging
-# ---------------------------------------------------------------------------
 logging.basicConfig(level=logging.INFO, format="%(message)s")
-logging.getLogger("discord").propagate = False
-
-
-# ---------------------------------------------------------------------------
-# Configuration
-# ---------------------------------------------------------------------------
-PROJECT_ID = os.environ.get("GOOGLE_CLOUD_PROJECT")
-DB_HOST = os.environ.get("DB_HOST")
-DB_NAME = os.environ.get("DB_NAME", "postgres")
-DB_USER = os.environ.get("DB_USER")
-GUILD_NAME = os.environ.get("GUILD_NAME")
-
-LOCAL_ENV_NAMES = {
-    "discord-token": "DISCORD_BOT_TOKEN",
-    "db-password": "DB_PASSWORD",
-}
-
+log = logging.getLogger("die.sync")
+log.setLevel(logging.INFO)
+BATCH_SIZE = 500
+LOCK_ID = 72615001  # All writers of this single-guild snapshot must use this key.
 _secret_client = None
 
 
-def get_secret(secret_id: str) -> str:
-    """
-    Return a secret value.
-    1. Local testing / env-var secrets: use the matching environment variable
-       (or .env entry). On Cloud Run functions this is what
-       `--set-secrets DISCORD_BOT_TOKEN=discord-token:latest,...` provides.
-    2. Otherwise: fetch the latest version from Secret Manager.
-    """
-    local_value = os.environ.get(LOCAL_ENV_NAMES.get(secret_id, ""))
-    if local_value:
-        return local_value
+class SyncError(Exception):
+    """Only use messages safe to write to operational logs."""
 
+
+def required(name):
+    value = os.getenv(name)
+    if not value:
+        raise SyncError(f"Missing environment variable {name}")
+    return value
+
+
+def secret(name, secret_id):
+    value = os.getenv(name)
+    if value:
+        return value
     global _secret_client
+    project = required("GOOGLE_CLOUD_PROJECT")
     if _secret_client is None:
-        # Imported lazily so the (heavy) Secret Manager client is only loaded
-        # when a secret is not supplied through an environment variable.
         from google.cloud import secretmanager
-
         _secret_client = secretmanager.SecretManagerServiceClient()
-
-    name = f"projects/{PROJECT_ID}/secrets/{secret_id}/versions/latest"
-    response = _secret_client.access_secret_version(request={"name": name})
-    return response.payload.data.decode("UTF-8")
+    path = f"projects/{project}/secrets/{secret_id}/versions/latest"
+    result = _secret_client.access_secret_version(
+        request={"name": path}, timeout=10, retry=None
+    )
+    return result.payload.data.decode("utf-8")
 
 
 def connect_to_db():
-    """Connect to Supabase PostgreSQL through its transaction pooler."""
-    try:
-        conn = psycopg2.connect(
-            host=DB_HOST,
-            dbname=DB_NAME,
-            user=DB_USER,
-            password=get_secret("db-password"),
-            port=6543,
-            sslmode="require",
-            connect_timeout=10,
+    return psycopg2.connect(
+        host=required("DB_HOST"), port=6543, dbname=os.getenv("DB_NAME", "postgres"),
+        user=required("DB_USER"), password=secret("DB_PASSWORD", "db-password"),
+        sslmode="require", connect_timeout=10, application_name="die_member_sync",
+    )
+
+
+def batches(items):
+    iterator = iter(items)
+    while batch := list(islice(iterator, BATCH_SIZE)):
+        yield batch
+
+
+def utc(dt):
+    # Discord supplies UTC-aware timestamps.
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+# Row order shared by the insert and update. Use strings for time values in
+# VALUES so PostgreSQL can resolve them against the actual column types.
+FIELDS = (
+    "discord_id", "username", "display_name", "top_role", "current_status",
+    "roles", "num_roles", "boosting_since", "permissions", "screening_pending",
+    "member_since", "joined_discord",
+)
+
+
+
+async def snapshot(guild):
+    if guild is None or guild.unavailable:
+        raise SyncError("Configured guild missing or unavailable")
+    if not guild.chunked:
+        await guild.chunk(cache=True)
+    # The cache also retains online presences from the initial guild event.
+    members = guild.members
+    expected = guild.member_count
+    if (not expected or len(members) != expected or guild.unavailable
+            or guild.me is None):
+        raise SyncError(f"Unverified snapshot: expected={expected} got={len(members)}")
+    rows = {}
+    comma_roles = set()
+    for m in members:
+        if m.joined_at is None or m.id in rows or m.guild.id != guild.id:
+            raise SyncError("Missing join time, duplicate member or wrong guild")
+        roles = m.roles
+        names = [r.name for r in roles]
+        # Existing SQL views split on commas. Do not silently rename roles.
+        comma_roles.update(r.id for r in roles if "," in r.name)
+        rows[m.id] = (
+            m.id, m.name, m.display_name, roles[-1].name if roles else None,
+            str(m.status), ",".join(names), len(names),
+            m.premium_since.isoformat() if m.premium_since else None,
+            str(m.guild_permissions), m.pending, utc(m.joined_at), m.created_at.isoformat(),
         )
-        logging.info("Successfully connected to Database...")
-        return conn
-    except psycopg2.Error as error:
-        logging.error("Database connection error: %s", error)
-        return None
+    if guild.me.id not in rows:
+        raise SyncError("Sync bot missing from snapshot")
+    if comma_roles:
+        log.warning("Comma-delimited roles ambiguous; check role IDs %s", sorted(comma_roles))
+    return rows
 
 
-# Maximum number of rows (or IDs) sent to PostgreSQL in a single statement.
-BATCH_SIZE = 500
-
-
-def chunked(items, size=BATCH_SIZE):
-    """Yield fixed-size slices of a list so no single statement grows unbounded."""
-    for start in range(0, len(items), size):
-        yield items[start:start + size]
-
-
-async def run_discord_sync() -> dict:
-    """
-    Pull a complete Discord member snapshot, compare it with PostgreSQL,
-    and persist new joins, departures, rejoins, and changed member details.
-
-    Existing event IDs are never rewritten. PostgreSQL assigns each new
-    member_events.event_id through the table's existing sequence.
-
-    All database writes are sent as set-based / multi-row statements rather
-    than one statement per member, and everything is committed once.
-    """
-    intents = discord.Intents.default()
-    intents.members = True
-    intents.presences = True
-    # message_content is not required for this scheduled member-sync job.
-
-    bot = commands.Bot(command_prefix="!", intents=intents)
-    outcome = {"status": "error", "detail": "on_ready never fired"}
-    sync_started = False
-
-    @bot.event
-    async def on_ready():
-        nonlocal sync_started
-
-        # on_ready can fire again after a reconnect. Run this scheduled sync
-        # only once during this invocation.
-        if sync_started:
-            return
-        sync_started = True
-        started_at = time.perf_counter()
-
-        conn = None
-        cursor = None
-
+async def collect(guild_id, token):
+    intents = discord.Intents.none()
+    intents.guilds = intents.members = intents.presences = True
+    # A new client per request. Only this coroutine takes a snapshot, even
+    # when the gateway dispatches more than one ready event.
+    async with discord.Client(intents=intents, chunk_guilds_at_startup=False) as client:
+        gateway = asyncio.create_task(client.start(token, reconnect=False))
+        ready = asyncio.create_task(client.wait_until_ready())
         try:
-            logging.info("\n%s\nBot connected as %s...", "-" * 50, bot.user)
-
-            guild = discord.utils.get(bot.guilds, name=GUILD_NAME)
-            if guild is None:
-                raise RuntimeError(f"Guild '{GUILD_NAME}' not found.")
-
-            # Use the existing cache when discord.py confirms it contains
-            # the full guild membership. Otherwise request all members.
-            # Intents.members=True is required for accurate member chunking.
-            if guild.chunked:
-                logging.info(
-                    "Guild member cache is complete. Using cached members."
-                )
-                current_member_list = guild.members
-            else:
-                logging.info(
-                    "Guild member cache is incomplete. "
-                    "Requesting the full member list from Discord..."
-                )
-                current_member_list = await guild.chunk(cache=True)
-
-            current_members = {
-                member.id: member for member in current_member_list
-            }
-
-            # Do not interpret an incomplete snapshot as member departures.
-            # Discord's count and member-list response are not an atomic
-            # snapshot, so a member joining/leaving during retrieval can
-            # briefly cause a mismatch. In that case, abort safely and retry
-            # on the next scheduled run rather than modifying database state.
-            expected_member_count = guild.member_count
-            if (
-                expected_member_count is not None
-                and len(current_members) != expected_member_count
-            ):
-                raise RuntimeError(
-                    "Discord member snapshot count mismatch: "
-                    f"retrieved {len(current_members)} members, "
-                    f"Discord currently reports {expected_member_count}. "
-                    "No database changes were made; retry on the next sync."
-                )
-
-            conn = connect_to_db()
-            if conn is None:
-                raise RuntimeError("Database connection failed.")
-
-            cursor = conn.cursor()
-
-            # Fetch all known active member IDs once.
-            cursor.execute("SELECT discord_id FROM server_members")
-            known_members = {row[0] for row in cursor.fetchall()}
-
-            current_ids = set(current_members)
-            new_ids = current_ids - known_members
-            left_ids = known_members - current_ids
-            existing_ids = current_ids & known_members
-
-            changed_existing_members_count = 0
-
-            # Fetch former-member IDs for this batch of new IDs in one query,
-            # rather than issuing one SELECT for every new member.
-            former_member_ids = set()
-            if new_ids:
-                cursor.execute(
-                    """
-                    SELECT discord_id
-                    FROM former_members
-                    WHERE discord_id = ANY(%s)
-                    """,
-                    (list(new_ids),),
-                )
-                former_member_ids = {row[0] for row in cursor.fetchall()}
-
-            # A new ID that is already in former_members is a rejoin.
-            rejoined_ids = new_ids & former_member_ids
-            rejoined_members_count = len(rejoined_ids)
-            new_members_count = len(new_ids) - rejoined_members_count
-
-            # ----------------------------------------------------------------
-            # Process new members, including returning former members.
-            # ----------------------------------------------------------------
-
-            # Returning members are removed from former_members first
-            # (same DELETE as before, one statement per batch of IDs).
-            for batch in chunked(sorted(rejoined_ids)):
-                cursor.execute(
-                    "DELETE FROM former_members WHERE discord_id = ANY(%s)",
-                    (batch,),
-                )
-
-            new_member_rows = []
-            join_event_rows = []
-            for member_id in sorted(new_ids):
-                member = current_members[member_id]
-
-                member_since = (
-                    member.joined_at.isoformat() if member.joined_at else None
-                )
-                boosting_since = (
-                    member.premium_since.isoformat()
-                    if member.premium_since else None
-                )
-                joined_discord = member.created_at.isoformat()
-
-                new_member_rows.append(
-                    (
-                        member.id,
-                        member.name,
-                        member.display_name,
-                        member.top_role.name if member.top_role else None,
-                        str(member.status),
-                        member_since,
-                        ",".join(role.name for role in member.roles),
-                        len(member.roles),
-                        boosting_since,
-                        joined_discord,
-                        str(member.guild_permissions),
-                        member.pending,
-                    )
-                )
-
-                # Preserve the original join-event timestamp: Discord's
-                # actual member.joined_at value.
-                join_event_rows.append((member_id, member_since))
-
-            if new_member_rows:
-                execute_values(
-                    cursor,
-                    """
-                    INSERT INTO server_members (
-                        discord_id, username, display_name, top_role,
-                        current_status, member_since, roles, num_roles,
-                        boosting_since, joined_discord, permissions,
-                        screening_pending
-                    )
-                    VALUES %s
-                    ON CONFLICT (discord_id) DO UPDATE SET
-                        username = EXCLUDED.username,
-                        display_name = EXCLUDED.display_name,
-                        top_role = EXCLUDED.top_role,
-                        current_status = EXCLUDED.current_status,
-                        member_since = EXCLUDED.member_since,
-                        roles = EXCLUDED.roles,
-                        num_roles = EXCLUDED.num_roles,
-                        boosting_since = EXCLUDED.boosting_since,
-                        permissions = EXCLUDED.permissions,
-                        screening_pending = EXCLUDED.screening_pending
-                    WHERE
-                        server_members.username
-                            IS DISTINCT FROM EXCLUDED.username
-                        OR server_members.display_name
-                            IS DISTINCT FROM EXCLUDED.display_name
-                        OR server_members.top_role
-                            IS DISTINCT FROM EXCLUDED.top_role
-                        OR server_members.current_status
-                            IS DISTINCT FROM EXCLUDED.current_status
-                        OR server_members.member_since
-                            IS DISTINCT FROM EXCLUDED.member_since
-                        OR server_members.roles
-                            IS DISTINCT FROM EXCLUDED.roles
-                        OR server_members.num_roles
-                            IS DISTINCT FROM EXCLUDED.num_roles
-                        OR server_members.boosting_since
-                            IS DISTINCT FROM EXCLUDED.boosting_since
-                        OR server_members.permissions
-                            IS DISTINCT FROM EXCLUDED.permissions
-                        OR server_members.screening_pending
-                            IS DISTINCT FROM EXCLUDED.screening_pending
-                    """,
-                    new_member_rows,
-                    page_size=BATCH_SIZE,
-                )
-
-                execute_values(
-                    cursor,
-                    """
-                    INSERT INTO member_events (
-                        discord_id, event_type, event_datetime
-                    )
-                    VALUES %s
-                    """,
-                    join_event_rows,
-                    template="(%s, 1, %s)",
-                    page_size=BATCH_SIZE,
-                )
-
-            # ----------------------------------------------------------------
-            # Update existing members only when tracked values have changed.
-            # member_since and joined_discord remain untouched, as before.
-            #
-            # The current values are loaded into a transaction-scoped temp
-            # table (typed from server_members itself, dropped automatically
-            # at commit/rollback), then applied with one UPDATE ... FROM that
-            # only touches rows whose tracked values differ.
-            # ----------------------------------------------------------------
-            if existing_ids:
-                cursor.execute(
-                    """
-                    CREATE TEMP TABLE tmp_existing_members
-                    ON COMMIT DROP AS
-                    SELECT
-                        discord_id, username, display_name, top_role,
-                        current_status, roles, num_roles, boosting_since,
-                        permissions, screening_pending
-                    FROM server_members
-                    WITH NO DATA
-                    """
-                )
-
-                existing_member_rows = []
-                for member_id in sorted(existing_ids):
-                    member = current_members[member_id]
-                    existing_member_rows.append(
-                        (
-                            member_id,
-                            member.name,
-                            member.display_name,
-                            member.top_role.name if member.top_role else None,
-                            str(member.status),
-                            ",".join(role.name for role in member.roles),
-                            len(member.roles),
-                            (
-                                member.premium_since.isoformat()
-                                if member.premium_since else None
-                            ),
-                            str(member.guild_permissions),
-                            member.pending,
-                        )
-                    )
-
-                execute_values(
-                    cursor,
-                    """
-                    INSERT INTO tmp_existing_members (
-                        discord_id, username, display_name, top_role,
-                        current_status, roles, num_roles, boosting_since,
-                        permissions, screening_pending
-                    )
-                    VALUES %s
-                    """,
-                    existing_member_rows,
-                    page_size=BATCH_SIZE,
-                )
-
-                cursor.execute(
-                    """
-                    UPDATE server_members AS s
-                    SET
-                        username = t.username,
-                        display_name = t.display_name,
-                        top_role = t.top_role,
-                        current_status = t.current_status,
-                        roles = t.roles,
-                        num_roles = t.num_roles,
-                        boosting_since = t.boosting_since,
-                        permissions = t.permissions,
-                        screening_pending = t.screening_pending
-                    FROM tmp_existing_members AS t
-                    WHERE s.discord_id = t.discord_id
-                      AND (
-                        s.username IS DISTINCT FROM t.username
-                        OR s.display_name IS DISTINCT FROM t.display_name
-                        OR s.top_role IS DISTINCT FROM t.top_role
-                        OR s.current_status IS DISTINCT FROM t.current_status
-                        OR s.roles IS DISTINCT FROM t.roles
-                        OR s.num_roles IS DISTINCT FROM t.num_roles
-                        OR s.boosting_since IS DISTINCT FROM t.boosting_since
-                        OR s.permissions IS DISTINCT FROM t.permissions
-                        OR s.screening_pending
-                            IS DISTINCT FROM t.screening_pending
-                      )
-                    """
-                )
-                changed_existing_members_count = cursor.rowcount
-
-            # ----------------------------------------------------------------
-            # Process members who left.
-            # Preserve the original leave timestamp semantics:
-            # detection time using NOW() AT TIME ZONE 'UTC'.
-            # ----------------------------------------------------------------
-            left_list = sorted(left_ids)
-            left_members_count = len(left_list)
-
-            for batch in chunked(left_list):
-                cursor.execute(
-                    """
-                    INSERT INTO former_members (
-                        discord_id, username, display_name, top_role,
-                        joined_at, roles, num_roles, boosting_since,
-                        joined_discord, permissions, screening_pending,
-                        left_before
-                    )
-                    SELECT
-                        discord_id, username, display_name, top_role,
-                        member_since, roles, num_roles, boosting_since,
-                        joined_discord, permissions, screening_pending,
-                        NOW() AT TIME ZONE 'UTC'
-                    FROM server_members
-                    WHERE discord_id = ANY(%s)
-                    ON CONFLICT (discord_id) DO UPDATE SET
-                        left_before = EXCLUDED.left_before
-                    """,
-                    (batch,),
-                )
-
-                cursor.execute(
-                    "DELETE FROM server_members WHERE discord_id = ANY(%s)",
-                    (batch,),
-                )
-
-            if left_list:
-                execute_values(
-                    cursor,
-                    """
-                    INSERT INTO member_events (
-                        discord_id, event_type, event_datetime
-                    )
-                    VALUES %s
-                    """,
-                    [(member_id,) for member_id in left_list],
-                    template="(%s, -1, NOW() AT TIME ZONE 'UTC')",
-                    page_size=BATCH_SIZE,
-                )
-
-            # Read final counts inside the same transaction (one round trip),
-            # then commit once.
-            cursor.execute(
-                """
-                SELECT
-                    (SELECT COUNT(*) FROM server_members),
-                    (SELECT COUNT(*) FROM former_members),
-                    (SELECT COUNT(*) FROM member_events)
-                """
-            )
-            server_count, former_count, events_count = cursor.fetchone()
-
-            conn.commit()
-
-            logging.info(
-                "\nMembers Updates:\n"
-                " New = %s\n Left = %s\n Rejoined = %s\n"
-                " Existing members changed = %s",
-                new_members_count,
-                left_members_count,
-                rejoined_members_count,
-                changed_existing_members_count,
-            )
-            logging.info(
-                "\nFinal Count:\n"
-                " Server Members = %s\n Former Members = %s\n"
-                " Member Events = %s",
-                server_count,
-                former_count,
-                events_count,
-            )
-            logging.info("\nData Updated Successfully!!")
-            logging.info("Sync duration: %.2fs", time.perf_counter() - started_at)
-
-            outcome.update(
-                status="success",
-                detail=(
-                    f"new={new_members_count}, "
-                    f"left={left_members_count}, "
-                    f"rejoined={rejoined_members_count}, "
-                    f"total_members={server_count}"
-                ),
-            )
-
-        except Exception as error:
-            logging.exception("Error during Discord member sync")
-            if conn is not None:
-                conn.rollback()
-            outcome.update(status="error", detail=str(error))
-
+            async with asyncio.timeout(90):
+                await asyncio.wait((gateway, ready), return_when=asyncio.FIRST_COMPLETED)
+                if gateway.done():
+                    gateway.result()
+                    raise SyncError("Gateway closed before snapshot")
+                await ready
+                rows = await snapshot(client.get_guild(guild_id))
+                if gateway.done() or not client.is_ready():
+                    raise SyncError("Gateway disconnected during snapshot")
+                return rows
         finally:
-            if cursor is not None:
-                cursor.close()
-            if conn is not None:
-                conn.close()
-            await bot.close()
+            ready.cancel()
+            gateway.cancel()
+            await asyncio.gather(ready, gateway, return_exceptions=True)
 
-    bot_token = get_secret("discord-token")
-    await bot.start(bot_token)
-    return outcome
+
+# Only constant column names enter this SQL. The extra typed NULL row is
+# excluded by the primary-key join. It types even an all-NULL boost column.
+def columns(names, prefix=""):
+    return ", ".join(prefix + name for name in names)
+
+
+def update_sql(fields):
+    mutable = fields[1:]
+    return f"""
+UPDATE public.server_members AS s
+SET {', '.join(f'{name} = v.{name}' for name in mutable)}
+FROM (VALUES
+    ({columns(fields, '(NULL::public.server_members).')}),
+    %s
+) AS v({columns(fields)})
+WHERE s.discord_id = v.discord_id
+  AND ROW({columns(mutable, 's.')})
+      IS DISTINCT FROM ROW({columns(mutable, 'v.')})
+"""
+# Keep the join timestamp off the wire on ordinary updates.
+UPDATE_SQL = update_sql(FIELDS[:-2])
+
+INSERT_SQL = f"""
+INSERT INTO public.server_members ({columns(FIELDS)}) VALUES %s
+"""
+EVENT_SQL = """
+INSERT INTO public.member_events (discord_id, event_type, event_datetime)
+VALUES %s
+"""
+ARCHIVE_SQL = """
+INSERT INTO public.former_members (
+    discord_id, username, display_name, top_role, joined_at, roles, num_roles,
+    boosting_since, joined_discord, permissions, screening_pending, left_before
+)
+SELECT discord_id, username, display_name, top_role, member_since, roles,
+       num_roles, boosting_since, joined_discord, permissions, screening_pending,
+       NOW() AT TIME ZONE 'UTC'
+FROM public.server_members WHERE discord_id = ANY(%s)
+ON CONFLICT (discord_id) DO UPDATE SET left_before = EXCLUDED.left_before
+"""
+
+
+def apply_snapshot(cur, rows):
+    if not rows:
+        raise SyncError("Refusing empty snapshot")
+    # Transaction pooler: settings and lock end with this transaction.
+    # One round trip for session-local settings, lock and membership read.
+    cur.execute("""
+        SET LOCAL TIME ZONE 'UTC';
+        SET LOCAL lock_timeout = '3s';
+        SET LOCAL statement_timeout = '20s';
+        WITH guard AS MATERIALIZED (SELECT pg_try_advisory_xact_lock(%s) AS ok)
+        SELECT g.ok, s.discord_id
+        FROM guard g LEFT JOIN public.server_members s ON g.ok
+    """, (LOCK_ID,))
+    records = cur.fetchall()
+    if not records[0][0]:
+        raise SyncError("Another sync holds the database lock; retry later")
+    known = {key for _, key in records if key is not None}
+    del records
+    left = known - rows.keys()
+    cap = int(os.getenv("MAX_DEPARTURES", str(max(5, (len(known) + 19) // 20))))
+    if cap < 0:
+        raise SyncError("MAX_DEPARTURES must be nonnegative")
+    if len(left) > cap or (known and len(left) == len(known)):
+        raise SyncError(f"Departure guard: {len(left)} of {len(known)} missing, cap={cap}")
+
+    new = rows.keys() - known
+    existing = rows.keys() & known
+    # Match the existing tenure/event contract. Only a confirmed new or
+    # returning member gets a join timestamp. Never move the start date of
+    # a continuing membership without a corresponding history transition.
+    returned = 0
+    for ids in batches(sorted(new)):
+        # Only former IDs are deleted. rowcount replaces a separate lookup.
+        cur.execute("DELETE FROM public.former_members WHERE discord_id = ANY(%s)", (ids,))
+        returned += cur.rowcount
+        values = [rows[k][:-2] + (rows[k][-2].isoformat(), rows[k][-1]) for k in ids]
+        # Unexpected conflicting inserts abort the transaction before events.
+        execute_values(cur, INSERT_SQL, values, page_size=BATCH_SIZE)
+        execute_values(cur, EVENT_SQL, [(k, rows[k][-2].isoformat()) for k in ids],
+                       template="(%s, 1, %s)", page_size=BATCH_SIZE)
+
+    changed = 0
+    for ids in batches(sorted(existing)):
+        execute_values(cur, UPDATE_SQL, [rows[k][:-2] for k in ids], page_size=BATCH_SIZE)
+        changed += cur.rowcount
+
+    for ids in batches(sorted(left)):
+        cur.execute(ARCHIVE_SQL, (ids,))
+        if cur.rowcount != len(ids):
+            raise SyncError("Departure archive mismatch")
+        cur.execute("DELETE FROM public.server_members WHERE discord_id = ANY(%s)", (ids,))
+        if cur.rowcount != len(ids):
+            raise SyncError("Departure delete mismatch")
+        execute_values(cur, EVENT_SQL, [(k,) for k in ids],
+                       template="(%s, -1, NOW() AT TIME ZONE 'UTC')", page_size=BATCH_SIZE)
+
+    cur.execute("SELECT count(*) FROM public.server_members")
+    total = cur.fetchone()[0]
+    if total != len(rows):
+        raise SyncError(f"Final count mismatch: expected {len(rows)}, found {total}")
+    return dict(new=len(new) - returned, left=len(left), rejoined=returned,
+                total_members=total, changed=changed)
+
+
+def persist(rows):
+    # Close the Discord client first. No event loop is running during psycopg2 I/O.
+    with closing(connect_to_db()) as conn:
+        with conn, conn.cursor() as cur:
+            return apply_snapshot(cur, rows)  # context commits or rolls back once
 
 
 @functions_framework.http
 def run_discord_pull(request):
-    """HTTP entry point. Cloud Scheduler calls this on a timer."""
+    start = time.perf_counter()
+    phase = "configuration"
     try:
-        result = asyncio.run(run_discord_sync())
-    except Exception as error:
-        logging.exception("Fatal error running Discord sync")
-        return f"Failed: {error}", 500
+        guild_id = int(required("DISCORD_GUILD_ID"))
+        if guild_id <= 0:
+            raise SyncError("Invalid DISCORD_GUILD_ID")
+        token = secret("DISCORD_BOT_TOKEN", "discord-token")
+        phase = "discord"
+        rows = asyncio.run(collect(guild_id, token))
+        db_start = time.perf_counter()
+        phase = "database"
+        result = persist(rows)
+        end = time.perf_counter()
+        summary = ", ".join(f"{key}={result[key]}" for key in
+                            ("new", "left", "rejoined", "total_members"))
+        log.info("Sync OK %s changed=%d pre_db=%.3fs db=%.3fs total=%.3fs",
+                 summary, result["changed"], db_start - start, end - db_start, end - start)
+        return f"Discord data pull completed: {summary}", 200
+    except Exception as exc:
+        # Database exceptions can include a complete member row or query.
+        reason = str(exc) if isinstance(exc, SyncError) else type(exc).__name__
+        log.error("Sync failed phase=%s reason=%s sqlstate=%s elapsed=%.3fs",
+                  phase, reason, getattr(exc, "pgcode", None), time.perf_counter() - start)
+        return "Discord data pull failed. Check function logs.", 500
 
-    if result["status"] == "success":
-        return f"Discord data pull completed: {result['detail']}", 200
-    return f"Discord data pull failed: {result['detail']}", 500
 
-
-# ---------------------------------------------------------------------------
-# Local testing entry point
-# ---------------------------------------------------------------------------
 if __name__ == "__main__":
-    result = asyncio.run(run_discord_sync())
-    logging.info(
-        "\nRESULT: %s - %s",
-        result["status"].upper(),
-        result["detail"],
-    )
+    message, code = run_discord_pull(None)
+    print(message)
+    raise SystemExit(0 if code == 200 else 1)
