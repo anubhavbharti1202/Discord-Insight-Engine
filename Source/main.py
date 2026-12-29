@@ -164,10 +164,10 @@ def columns(names, prefix=""):
 def update_sql(fields):
     mutable = fields[1:]
     return f"""
-UPDATE public.server_members AS s
+UPDATE public.member_current AS s
 SET {', '.join(f'{name} = v.{name}' for name in mutable)}
 FROM (VALUES
-    ({columns(fields, '(NULL::public.server_members).')}),
+    ({columns(fields, '(NULL::public.member_current).')}),
     %s
 ) AS v({columns(fields)})
 WHERE s.discord_id = v.discord_id
@@ -178,21 +178,21 @@ WHERE s.discord_id = v.discord_id
 UPDATE_SQL = update_sql(FIELDS[:-2])
 
 INSERT_SQL = f"""
-INSERT INTO public.server_members ({columns(FIELDS)}) VALUES %s
+INSERT INTO public.member_current ({columns(FIELDS)}) VALUES %s
 """
 EVENT_SQL = """
 INSERT INTO public.member_events (discord_id, event_type, event_datetime)
 VALUES %s
 """
 ARCHIVE_SQL = """
-INSERT INTO public.former_members (
+INSERT INTO public.member_former (
     discord_id, username, display_name, top_role, joined_at, roles, num_roles,
     boosting_since, joined_discord, permissions, screening_pending, left_before
 )
 SELECT discord_id, username, display_name, top_role, member_since, roles,
        num_roles, boosting_since, joined_discord, permissions, screening_pending,
        NOW() AT TIME ZONE 'UTC'
-FROM public.server_members WHERE discord_id = ANY(%s)
+FROM public.member_current WHERE discord_id = ANY(%s)
 ON CONFLICT (discord_id) DO UPDATE SET left_before = EXCLUDED.left_before
 """
 
@@ -208,7 +208,7 @@ def apply_snapshot(cur, rows):
         SET LOCAL statement_timeout = '20s';
         WITH guard AS MATERIALIZED (SELECT pg_try_advisory_xact_lock(%s) AS ok)
         SELECT g.ok, s.discord_id
-        FROM guard g LEFT JOIN public.server_members s ON g.ok
+        FROM guard g LEFT JOIN public.member_current s ON g.ok
     """, (LOCK_ID,))
     records = cur.fetchall()
     if not records[0][0]:
@@ -230,7 +230,7 @@ def apply_snapshot(cur, rows):
     returned = 0
     for ids in batches(sorted(new)):
         # Only former IDs are deleted. rowcount replaces a separate lookup.
-        cur.execute("DELETE FROM public.former_members WHERE discord_id = ANY(%s)", (ids,))
+        cur.execute("DELETE FROM public.member_former WHERE discord_id = ANY(%s)", (ids,))
         returned += cur.rowcount
         values = [rows[k][:-2] + (rows[k][-2].isoformat(), rows[k][-1]) for k in ids]
         # Unexpected conflicting inserts abort the transaction before events.
@@ -247,13 +247,13 @@ def apply_snapshot(cur, rows):
         cur.execute(ARCHIVE_SQL, (ids,))
         if cur.rowcount != len(ids):
             raise SyncError("Departure archive mismatch")
-        cur.execute("DELETE FROM public.server_members WHERE discord_id = ANY(%s)", (ids,))
+        cur.execute("DELETE FROM public.member_current WHERE discord_id = ANY(%s)", (ids,))
         if cur.rowcount != len(ids):
             raise SyncError("Departure delete mismatch")
         execute_values(cur, EVENT_SQL, [(k,) for k in ids],
                        template="(%s, -1, NOW() AT TIME ZONE 'UTC')", page_size=BATCH_SIZE)
 
-    cur.execute("SELECT count(*) FROM public.server_members")
+    cur.execute("SELECT count(*) FROM public.member_current")
     total = cur.fetchone()[0]
     if total != len(rows):
         raise SyncError(f"Final count mismatch: expected {len(rows)}, found {total}")
