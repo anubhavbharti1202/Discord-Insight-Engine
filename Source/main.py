@@ -4,7 +4,7 @@ HTTP entry point: run_discord_pull. Existing tables and triggers in public.
 Set DISCORD_GUILD_ID (numeric server ID), DB_HOST (Supabase transaction pooler),
 DB_USER and optionally DB_NAME (postgres). Use the same injected DISCORD_BOT_TOKEN
 and DB_PASSWORD or GOOGLE_CLOUD_PROJECT with google-cloud-secret-manager.
-Keep Server Members and Presence intents enabled. No new tables or scheduled jobs.
+Keep Server Members and Presence intents enabled. Optional diagnostics use the private die_ops schema.
 
 MAX_DEPARTURES optionally sets a per-run safety cap. Default: 5% rounded up,
 at least five. A blocked run changes nothing. Verify genuine mass departures
@@ -16,7 +16,7 @@ import logging
 import os
 import time
 from contextlib import closing
-from datetime import timezone
+from datetime import datetime, timezone
 from itertools import islice
 
 import discord
@@ -197,23 +197,53 @@ ON CONFLICT (discord_id) DO UPDATE SET left_before = EXCLUDED.left_before
 """
 
 
-def apply_snapshot(cur, rows):
+def record_join_drift(cur, rows, prior, existing):
+    """Keep Discord evidence for review without inventing a leave timestamp."""
+    drift = []
+    for key in existing:
+        before = prior[key]
+        if before is None:
+            continue
+        old = utc(before).replace(tzinfo=None)
+        new = utc(rows[key][-2]).replace(tzinfo=None)
+        if new > old:
+            drift.append((key, old, new))
+    if not drift:
+        return
+    # Optional diagnostics must also tolerate a database rollback to pre-die_ops.
+    cur.execute("SAVEPOINT join_review")
+    try:
+        execute_values(cur, """
+            INSERT INTO die_ops.join_review(discord_id,stored_join,observed_join)
+            VALUES %s ON CONFLICT (discord_id,observed_join) DO NOTHING
+        """, drift, page_size=BATCH_SIZE)
+    except psycopg2.Error as exc:
+        cur.execute("ROLLBACK TO SAVEPOINT join_review")
+        log.warning("Join review unavailable sqlstate=%s", exc.pgcode)
+    finally:
+        cur.execute("RELEASE SAVEPOINT join_review")
+    log.warning("Possible same-interval rejoins=%d; review membership periods", len(drift))
+
+
+def apply_snapshot(cur, rows, collected_at=None):
     if not rows:
         raise SyncError("Refusing empty snapshot")
     # Transaction pooler: settings and lock end with this transaction.
     # One round trip for session-local settings, lock and membership read.
     cur.execute("""
         SET LOCAL TIME ZONE 'UTC';
+        SET LOCAL die.collected_at = %s;
         SET LOCAL lock_timeout = '3s';
         SET LOCAL statement_timeout = '20s';
         WITH guard AS MATERIALIZED (SELECT pg_try_advisory_xact_lock(%s) AS ok)
-        SELECT g.ok, s.discord_id
+        SELECT g.ok, s.discord_id, s.member_since
         FROM guard g LEFT JOIN public.member_current s ON g.ok
-    """, (LOCK_ID,))
+    """, (utc(collected_at).isoformat() if collected_at else "", LOCK_ID))
     records = cur.fetchall()
     if not records[0][0]:
         raise SyncError("Another sync holds the database lock; retry later")
-    known = {key for _, key in records if key is not None}
+    prior = {key: joined for _, key, joined in records if key is not None}
+    known = prior.keys()
     del records
     left = known - rows.keys()
     cap = int(os.getenv("MAX_DEPARTURES", str(max(5, (len(known) + 19) // 20))))
@@ -238,6 +268,7 @@ def apply_snapshot(cur, rows):
         execute_values(cur, EVENT_SQL, [(k, rows[k][-2].isoformat()) for k in ids],
                        template="(%s, 1, %s)", page_size=BATCH_SIZE)
 
+    record_join_drift(cur, rows, prior, existing)
     changed = 0
     for ids in batches(sorted(existing)):
         execute_values(cur, UPDATE_SQL, [rows[k][:-2] for k in ids], page_size=BATCH_SIZE)
@@ -261,11 +292,11 @@ def apply_snapshot(cur, rows):
                 total_members=total, changed=changed)
 
 
-def persist(rows):
+def persist(rows, collected_at=None):
     # Close the Discord client first. No event loop is running during psycopg2 I/O.
     with closing(connect_to_db()) as conn:
         with conn, conn.cursor() as cur:
-            return apply_snapshot(cur, rows)  # context commits or rolls back once
+            return apply_snapshot(cur, rows, collected_at)  # context commits or rolls back once
 
 
 @functions_framework.http
@@ -279,9 +310,10 @@ def run_discord_pull(request):
         token = secret("DISCORD_BOT_TOKEN", "discord-token")
         phase = "discord"
         rows = asyncio.run(collect(guild_id, token))
+        collected_at = datetime.now(timezone.utc)
         db_start = time.perf_counter()
         phase = "database"
-        result = persist(rows)
+        result = persist(rows, collected_at)
         end = time.perf_counter()
         summary = ", ".join(f"{key}={result[key]}" for key in
                             ("new", "left", "rejoined", "total_members"))
@@ -300,3 +332,4 @@ if __name__ == "__main__":
     message, code = run_discord_pull(None)
     print(message)
     raise SystemExit(0 if code == 200 else 1)
+
