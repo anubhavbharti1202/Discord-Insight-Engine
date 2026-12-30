@@ -1,12 +1,16 @@
 
 steps:
   # Verify application behavior and the existing function before updating it.
-  - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
+  - name: 'python:3.12-slim'
     entrypoint: python3
     args: ['-m', 'unittest', 'discover', '-s', 'tests', '-v']
   - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
-    entrypoint: python3
-    args: ['ops/preflight.py', '$PROJECT_ID', 'asia-south1', 'discord-insight-pull']
+    entrypoint: bash
+    args:
+      - -ec
+      - |
+        py=$(command -v python3 || echo /usr/lib/google-cloud-sdk/platform/bundledpythonunix/bin/python3)
+        "$py" ops/preflight.py "$PROJECT_ID" asia-south1 discord-insight-pull
   - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
     entrypoint: gcloud
     args:
@@ -31,4 +35,3 @@ steps:
 
 options:
   logging: CLOUD_LOGGING_ONLY
-
